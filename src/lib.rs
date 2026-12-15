@@ -635,7 +635,7 @@ fn check_lnurl_url(url: &str) -> Result<(), ParseError> {
 		return Err(ParseError::InvalidLnurl(err));
 	}
 
-	let authority_end = authority.find(|c| c == '/' || c == '?' || c == '#');
+	let authority_end = authority.find(['/', '?', '#']);
 	let authority = &authority[..authority_end.unwrap_or(authority.len())];
 	let host_port = match authority.rfind('@') {
 		Some(idx) => &authority[idx + 1..],
