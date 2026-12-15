@@ -1,6 +1,6 @@
 [package]
 name = "bitcoin-payment-instructions"
-version = "0.8.0"
+version = "0.9.0-rc1"
 authors = ["Matt Corallo", "Ben Carman"]
 license = "MIT OR Apache-2.0"
 repository = "https://git.rust-bitcoin.org/rust-bitcoin/bitcoin-payment-instructions"
