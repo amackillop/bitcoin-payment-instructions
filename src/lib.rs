@@ -1976,6 +1976,11 @@ mod tests {
 		));
 	}
 
+	/// The reasons the amount checks give in `parse_resolved_instructions`.
+	const WHY_DIFFERED: &str = "Payment methods differed in ";
+	const WHY_AMOUNTLESS: &str =
+		"Had some payment methods in a BIP 321 bitcoin: URI with required amounts, some without";
+
 	#[tokio::test]
 	async fn parse_bip_21_amount_without_an_address_binds_the_invoice() {
 		let agreeing = unexpired_invoice(Some(1_000_000));
@@ -1986,13 +1991,11 @@ mod tests {
 			};
 		assert_eq!(parsed.ln_payment_amount(), Some(Amount::from_sats(1_000).unwrap()));
 
-		for amt_msat in [Some(2_000_000), None] {
+		for (amt_msat, why) in [(Some(2_000_000), WHY_DIFFERED), (None, WHY_AMOUNTLESS)] {
 			let invoice = unexpired_invoice(amt_msat);
 			let uri = format!("bitcoin:?amount=0.00001&lightning={invoice}");
-			assert!(
-				matches!(parse_mainnet(&uri).await, Err(ParseError::InconsistentInstructions(_))),
-				"{uri}"
-			);
+			let refused = parse_mainnet(&uri).await.err();
+			assert_eq!(refused, Some(ParseError::InconsistentInstructions(why)), "{uri}");
 		}
 	}
 
@@ -2004,7 +2007,8 @@ mod tests {
 
 		let past = unexpired_invoice(Some(1_100_001));
 		let uri = format!("bitcoin:?amount=0.00001&lightning={past}");
-		assert!(matches!(parse_mainnet(&uri).await, Err(ParseError::InconsistentInstructions(_))));
+		let refused = parse_mainnet(&uri).await.err();
+		assert_eq!(refused, Some(ParseError::InconsistentInstructions(WHY_DIFFERED)));
 	}
 
 	#[tokio::test]
@@ -2015,7 +2019,8 @@ mod tests {
 			.build()
 			.unwrap();
 		let uri = format!("bitcoin:?amount=0.00001&lno={offer}");
-		assert!(matches!(parse_mainnet(&uri).await, Err(ParseError::InconsistentInstructions(_))));
+		let refused = parse_mainnet(&uri).await.err();
+		assert_eq!(refused, Some(ParseError::InconsistentInstructions(WHY_AMOUNTLESS)));
 	}
 
 	#[cfg(not(feature = "std"))]
