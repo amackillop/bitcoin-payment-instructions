@@ -576,7 +576,7 @@ struct Bolt11Amounts {
 fn instructions_from_bolt11(
 	invoice: Bolt11Invoice, network: Network,
 ) -> Result<(Option<String>, Bolt11Amounts, impl Iterator<Item = PaymentMethod>), ParseError> {
-	if invoice.network() != network {
+	if invoice.currency() != Currency::from(network) {
 		return Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(invoice.currency())));
 	}
 	if let Some(expiry) = invoice.expires_at() {
@@ -1790,10 +1790,31 @@ mod tests {
 	#[tokio::test]
 	async fn wrong_network_names_a_simnet_invoices_currency() {
 		let invoice = unexpired_invoice_of(Currency::Simnet, Some(2_000_000)).to_string();
-		assert_eq!(
-			PaymentInstructions::parse(&invoice, Network::Signet, &DummyHrnResolver, false).await,
-			Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(Currency::Simnet))),
-		);
+		for network in [Network::Regtest, Network::Signet] {
+			assert_eq!(
+				PaymentInstructions::parse(&invoice, network, &DummyHrnResolver, false).await,
+				Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(Currency::Simnet))),
+				"{network}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_testnet_invoice_is_of_either_testnet() {
+		let invoice = unexpired_invoice_of(Currency::BitcoinTestnet, Some(2_000_000));
+		for network in [Network::Testnet, Network::Testnet4] {
+			let parsed =
+				PaymentInstructions::parse(&invoice.to_string(), network, &DummyHrnResolver, false)
+					.await;
+			let PaymentInstructions::FixedAmount(fixed) = parsed.unwrap() else {
+				panic!("{network}: an invoice with an amount is fixed-amount")
+			};
+			assert_eq!(
+				fixed.methods(),
+				&[PaymentMethod::LightningBolt11(invoice.clone())],
+				"{network}"
+			);
+		}
 	}
 
 	#[tokio::test]
