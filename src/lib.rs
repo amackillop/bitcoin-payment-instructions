@@ -48,7 +48,9 @@ use bitcoin::{address, Address, Network};
 use core::time::Duration;
 use lightning::offers::offer::{self, Offer};
 use lightning::offers::parse::Bolt12ParseError;
-use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescriptionRef, ParseOrSemanticError};
+use lightning_invoice::{
+	Bolt11Invoice, Bolt11InvoiceDescriptionRef, Currency, ParseOrSemanticError,
+};
 
 #[cfg(feature = "std")]
 mod dnssec_utils;
@@ -539,8 +541,9 @@ pub enum ParseError {
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub enum OtherNetwork {
-	/// A BOLT 11 invoice, for the given network (from its currency).
-	Bolt11(Network),
+	/// A BOLT 11 invoice, of the given currency. Its [`Bolt11Invoice::network`] cannot stand in:
+	/// it reads a simnet invoice as regtest.
+	Bolt11(Currency),
 	/// A BOLT 12 offer, for the given chains.
 	Bolt12(Vec<ChainHash>),
 	/// An on-chain address; one encoding can be valid on several networks.
@@ -574,7 +577,7 @@ fn instructions_from_bolt11(
 	invoice: Bolt11Invoice, network: Network,
 ) -> Result<(Option<String>, Bolt11Amounts, impl Iterator<Item = PaymentMethod>), ParseError> {
 	if invoice.network() != network {
-		return Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(invoice.network())));
+		return Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(invoice.currency())));
 	}
 	if let Some(expiry) = invoice.expires_at() {
 		check_expiry(expiry)?;
@@ -1778,10 +1781,19 @@ mod tests {
 					false
 				)
 				.await,
-				Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(Network::Bitcoin))),
+				Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(Currency::Bitcoin))),
 				"{instructions}"
 			);
 		}
+	}
+
+	#[tokio::test]
+	async fn wrong_network_names_a_simnet_invoices_currency() {
+		let invoice = unexpired_invoice_of(Currency::Simnet, Some(2_000_000)).to_string();
+		assert_eq!(
+			PaymentInstructions::parse(&invoice, Network::Signet, &DummyHrnResolver, false).await,
+			Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(Currency::Simnet))),
+		);
 	}
 
 	#[tokio::test]
@@ -1837,13 +1849,17 @@ mod tests {
 
 	/// A mainnet invoice that is not expired, for `amt_msat` if given.
 	fn unexpired_invoice(amt_msat: Option<u64>) -> Bolt11Invoice {
+		unexpired_invoice_of(Currency::Bitcoin, amt_msat)
+	}
+
+	fn unexpired_invoice_of(currency: Currency, amt_msat: Option<u64>) -> Bolt11Invoice {
 		use bitcoin::secp256k1::{Secp256k1, SecretKey};
 		use lightning::types::payment::{PaymentHash, PaymentSecret};
-		use lightning_invoice::{Currency, InvoiceBuilder};
+		use lightning_invoice::InvoiceBuilder;
 
 		let secp = Secp256k1::new();
 		let key = SecretKey::from_slice(&[42; 32]).unwrap();
-		let builder = InvoiceBuilder::new(Currency::Bitcoin)
+		let builder = InvoiceBuilder::new(currency)
 			.description(String::new())
 			.payment_hash(PaymentHash([1; 32]))
 			.payment_secret(PaymentSecret([2; 32]))
