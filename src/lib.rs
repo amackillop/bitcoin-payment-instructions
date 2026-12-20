@@ -895,6 +895,7 @@ fn parse_resolved_instructions(
 			let mut label = None;
 			let mut message = None;
 			let mut had_amt_param = false;
+			let mut uri_amt = None;
 			for param in params.split('&') {
 				let (k, v) = split_once(param, '=');
 				if k.eq_ignore_ascii_case("amount") || k.eq_ignore_ascii_case("req-amount") {
@@ -920,6 +921,7 @@ fn parse_resolved_instructions(
 						}
 						onchain_amt = Some(amount);
 						ark_amt = Some(amount);
+						uri_amt = Some(amount);
 					} else {
 						let err = "Missing value for an amount parameter in a BIP 321 bitcoin: URI";
 						return Err(ParseError::InvalidInstructions(err));
@@ -1008,6 +1010,11 @@ fn parse_resolved_instructions(
 				} else {
 					have_amountless_method = true;
 				}
+			}
+			// BIP 321's amount is the URI's, so it binds the URI's methods even with no address.
+			if let Some(amt) = uri_amt {
+				min_amt = min_amt.min(amt);
+				max_amt = max_amt.max(amt);
 			}
 			if have_amountless_method && have_non_btc_denominated_method {
 				let err = "Had some payment methods in a BIP 321 bitcoin: URI with required (non-BTC-denominated) amounts, some without";
@@ -1967,6 +1974,48 @@ mod tests {
 			parse_mainnet(&format!("bitcoin:{addr}?lightning={first}&lightning={second}")).await,
 			Err(ParseError::InconsistentInstructions(_))
 		));
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_amount_without_an_address_binds_the_invoice() {
+		let agreeing = unexpired_invoice(Some(1_000_000));
+		let parsed =
+			match parse_mainnet(&format!("bitcoin:?amount=0.00001&lightning={agreeing}")).await {
+				Ok(PaymentInstructions::FixedAmount(parsed)) => parsed,
+				other => panic!("{other:?}"),
+			};
+		assert_eq!(parsed.ln_payment_amount(), Some(Amount::from_sats(1_000).unwrap()));
+
+		for amt_msat in [Some(2_000_000), None] {
+			let invoice = unexpired_invoice(amt_msat);
+			let uri = format!("bitcoin:?amount=0.00001&lightning={invoice}");
+			assert!(
+				matches!(parse_mainnet(&uri).await, Err(ParseError::InconsistentInstructions(_))),
+				"{uri}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_amount_without_an_address_may_differ_by_max_amount_difference() {
+		let within = unexpired_invoice(Some(1_100_000));
+		let uri = format!("bitcoin:?amount=0.00001&lightning={within}");
+		assert!(matches!(parse_mainnet(&uri).await, Ok(PaymentInstructions::FixedAmount(_))));
+
+		let past = unexpired_invoice(Some(1_100_001));
+		let uri = format!("bitcoin:?amount=0.00001&lightning={past}");
+		assert!(matches!(parse_mainnet(&uri).await, Err(ParseError::InconsistentInstructions(_))));
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_amount_beside_an_amountless_offer_is_inconsistent() {
+		use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+		let key = SecretKey::from_slice(&[42; 32]).unwrap();
+		let offer = offer::OfferBuilder::new(PublicKey::from_secret_key(&Secp256k1::new(), &key))
+			.build()
+			.unwrap();
+		let uri = format!("bitcoin:?amount=0.00001&lno={offer}");
+		assert!(matches!(parse_mainnet(&uri).await, Err(ParseError::InconsistentInstructions(_))));
 	}
 
 	#[cfg(not(feature = "std"))]
