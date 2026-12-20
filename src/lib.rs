@@ -42,11 +42,15 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use bitcoin::address::NetworkUnchecked;
+use bitcoin::constants::ChainHash;
 use bitcoin::{address, Address, Network};
 use core::time::Duration;
 use lightning::offers::offer::{self, Offer};
 use lightning::offers::parse::Bolt12ParseError;
-use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescriptionRef, ParseOrSemanticError};
+use lightning_invoice::{
+	Bolt11Invoice, Bolt11InvoiceDescriptionRef, Currency, ParseOrSemanticError,
+};
 
 #[cfg(feature = "std")]
 mod dnssec_utils;
@@ -509,8 +513,9 @@ pub enum ParseError {
 	InvalidCashu(cashu::Error),
 	/// An invalid lnurl was encountered
 	InvalidLnurl(&'static str),
-	/// The payment instructions encoded instructions for a network other than the one specified.
-	WrongNetwork,
+	/// The payment instructions encoded instructions for a network other than the one specified,
+	/// as the contained [`OtherNetwork`] describes.
+	WrongNetwork(OtherNetwork),
 	/// Different parts of the payment instructions were inconsistent.
 	///
 	/// A developer-readable error string is provided, though you may or may not wish to provide
@@ -529,6 +534,25 @@ pub enum ParseError {
 	HrnResolutionError(&'static str),
 	/// The payment instructions have expired and are no longer payable.
 	InstructionsExpired,
+}
+
+/// An instruction for a network other than the one the payment instructions were parsed for, and
+/// the network(s) it is for.
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
+pub enum OtherNetwork {
+	/// A BOLT 11 invoice, of the given currency. Its [`Bolt11Invoice::network`] cannot stand in:
+	/// it reads a simnet invoice as regtest.
+	Bolt11(Currency),
+	/// A BOLT 12 offer, for the given chains.
+	Bolt12(Vec<ChainHash>),
+	/// An on-chain address; one encoding can be valid on several networks.
+	OnChain(Address<NetworkUnchecked>),
+	/// A Bark address, for the test networks if `testnet` (`tark`), otherwise for mainnet (`ark`).
+	Bark {
+		/// Whether the address uses Bark's test-network HRP.
+		testnet: bool,
+	},
 }
 
 fn check_expiry(_expiry: Duration) -> Result<(), ParseError> {
@@ -552,8 +576,8 @@ struct Bolt11Amounts {
 fn instructions_from_bolt11(
 	invoice: Bolt11Invoice, network: Network,
 ) -> Result<(Option<String>, Bolt11Amounts, impl Iterator<Item = PaymentMethod>), ParseError> {
-	if invoice.network() != network {
-		return Err(ParseError::WrongNetwork);
+	if invoice.currency() != Currency::from(network) {
+		return Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(invoice.currency())));
 	}
 	if let Some(expiry) = invoice.expires_at() {
 		check_expiry(expiry)?;
@@ -595,7 +619,7 @@ fn instructions_from_bolt11(
 
 fn check_offer(offer: Offer, net: Network) -> Result<(Option<String>, PaymentMethod), ParseError> {
 	if !offer.supports_chain(net.chain_hash()) {
-		return Err(ParseError::WrongNetwork);
+		return Err(ParseError::WrongNetwork(OtherNetwork::Bolt12(offer.chains())));
 	}
 	if let Some(expiry) = offer.absolute_expiry() {
 		check_expiry(expiry)?;
@@ -608,6 +632,24 @@ fn check_offer(offer: Offer, net: Network) -> Result<(Option<String>, PaymentMet
 		}
 	}
 	Ok((description, PaymentMethod::LightningBolt12(offer)))
+}
+
+fn require_onchain_network(
+	addr: Address<NetworkUnchecked>, network: Network,
+) -> Result<Address, ParseError> {
+	if addr.is_valid_for_network(network) {
+		Ok(addr.assume_checked())
+	} else {
+		Err(ParseError::WrongNetwork(OtherNetwork::OnChain(addr)))
+	}
+}
+
+fn require_bark_network(
+	addr: ark::BarkAddress, network: Network,
+) -> Result<ark::BarkAddress, ParseError> {
+	let testnet = addr.is_testnet();
+	addr.require_network(network)
+		.map_err(|_| ParseError::WrongNetwork(OtherNetwork::Bark { testnet }))
 }
 
 // What str.split_once() should do...
@@ -696,7 +738,7 @@ fn parse_resolved_instructions(
 		let mut pop_callback = None;
 		if !body.is_empty() {
 			let addr = Address::from_str(body).map_err(ParseError::InvalidOnChain)?;
-			let address = addr.require_network(network).map_err(|_| ParseError::WrongNetwork)?;
+			let address = require_onchain_network(addr, network)?;
 			methods.push(PaymentMethod::OnChain(address));
 		}
 		if let Some(params) = params {
@@ -717,8 +759,7 @@ fn parse_resolved_instructions(
 						}
 						let addr = Address::from_str(address_string)
 							.map_err(ParseError::InvalidOnChain)?;
-						let address =
-							addr.require_network(network).map_err(|_| ParseError::WrongNetwork)?;
+						let address = require_onchain_network(addr, network)?;
 						methods.push(PaymentMethod::OnChain(address));
 					} else {
 						let err = "BIP 321 bitcoin: URI contained a bc (Segwit address) instruction without a value";
@@ -751,8 +792,7 @@ fn parse_resolved_instructions(
 						}
 						let addr = ark::BarkAddress::from_str(address_string)
 							.map_err(ParseError::InvalidArk)?;
-						let address =
-							addr.require_network(network).map_err(|_| ParseError::WrongNetwork)?;
+						let address = require_bark_network(addr, network)?;
 						methods.push(PaymentMethod::Bark(address));
 					} else {
 						let err =
@@ -1033,7 +1073,7 @@ fn parse_resolved_instructions(
 			}))
 		}
 	} else if let Ok(addr) = Address::from_str(instructions) {
-		let address = addr.require_network(network).map_err(|_| ParseError::WrongNetwork)?;
+		let address = require_onchain_network(addr, network)?;
 		Ok(PaymentInstructions::ConfigurableAmount(ConfigurableAmountPaymentInstructions {
 			inner: PaymentInstructionsImpl {
 				description: None,
@@ -1049,7 +1089,7 @@ fn parse_resolved_instructions(
 			},
 		}))
 	} else if let Ok(addr) = ark::BarkAddress::from_str(instructions) {
-		let address = addr.require_network(network).map_err(|_| ParseError::WrongNetwork)?;
+		let address = require_bark_network(addr, network)?;
 		Ok(PaymentInstructions::ConfigurableAmount(ConfigurableAmountPaymentInstructions {
 			inner: PaymentInstructionsImpl {
 				description: None,
@@ -1290,7 +1330,6 @@ mod tests {
 	const SAMPLE_LNURL_FALLBACK_WITH_BOTH: &str = "https://service.com/giftcard/redeem?id=123&lightning=LNURL1DP68GURN8GHJ7MRWW4EXCTNDW46XJMNEDEJHGTNRDAKJ7TNHV4KXCTTTDEHHWM30D3H82UNVWQHHYETXW4HXG0AH8NK&extra=my_extra_param#extra2=another_extra_param";
 
 	const SAMPLE_BIP21_WITH_INVOICE: &str = "bitcoin:BC1QYLH3U67J673H6Y6ALV70M0PL2YZ53TZHVXGG7U?amount=0.00001&label=sbddesign%3A%20For%20lunch%20Tuesday&message=For%20lunch%20Tuesday&lightning=LNBC10U1P3PJ257PP5YZTKWJCZ5FTL5LAXKAV23ZMZEKAW37ZK6KMV80PK4XAEV5QHTZ7QDPDWD3XGER9WD5KWM36YPRX7U3QD36KUCMGYP282ETNV3SHJCQZPGXQYZ5VQSP5USYC4LK9CHSFP53KVCNVQ456GANH60D89REYKDNGSMTJ6YW3NHVQ9QYYSSQJCEWM5CJWZ4A6RFJX77C490YCED6PEMK0UPKXHY89CMM7SCT66K8GNEANWYKZGDRWRFJE69H9U5U0W57RRCSYSAS7GADWMZXC8C6T0SPJAZUP6";
-	#[cfg(not(feature = "std"))]
 	const SAMPLE_BIP21_WITH_INVOICE_ADDR: &str = "bc1qylh3u67j673h6y6alv70m0pl2yz53tzhvxgg7u";
 	#[cfg(not(feature = "std"))]
 	const SAMPLE_BIP21_WITH_INVOICE_INVOICE: &str = "lnbc10u1p3pj257pp5yztkwjcz5ftl5laxkav23zmzekaw37zk6kmv80pk4xaev5qhtz7qdpdwd3xger9wd5kwm36yprx7u3qd36kucmgyp282etnv3shjcqzpgxqyz5vqsp5usyc4lk9chsfp53kvcnvq456ganh60d89reykdngsmtj6yw3nhvq9qyyssqjcewm5cjwz4a6rfjx77c490yced6pemk0upkxhy89cmm7sct66k8gneanwykzgdrwrfje69h9u5u0w57rrcsysas7gadwmzxc8c6t0spjazup6";
@@ -1420,7 +1459,7 @@ mod tests {
 		}
 		assert!(matches!(
 			PaymentInstructions::parse(addr_str, Network::Bitcoin, &DummyHrnResolver, false).await,
-			Err(ParseError::WrongNetwork)
+			Err(ParseError::WrongNetwork(OtherNetwork::Bark { testnet: true }))
 		));
 	}
 
@@ -1694,7 +1733,7 @@ mod tests {
 
 		assert!(matches!(
 			PaymentInstructions::parse(&uri, Network::Bitcoin, &DummyHrnResolver, false).await,
-			Err(ParseError::WrongNetwork)
+			Err(ParseError::WrongNetwork(OtherNetwork::Bark { testnet: true }))
 		));
 	}
 
@@ -1707,6 +1746,140 @@ mod tests {
 			PaymentInstructions::parse(&uri, Network::Signet, &DummyHrnResolver, false).await,
 			Err(ParseError::InvalidInstructions(_))
 		));
+	}
+
+	#[tokio::test]
+	async fn wrong_network_names_the_invoices_network() {
+		let invoice = unexpired_invoice(Some(2_000_000)).to_string();
+		for instructions in [
+			invoice.clone(),
+			format!("lightning:{invoice}"),
+			format!("bitcoin:?lightning={invoice}"),
+		] {
+			assert_eq!(
+				PaymentInstructions::parse(
+					&instructions,
+					Network::Signet,
+					&DummyHrnResolver,
+					false
+				)
+				.await,
+				Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(Currency::Bitcoin))),
+				"{instructions}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn wrong_network_names_a_simnet_invoices_currency() {
+		let invoice = unexpired_invoice_of(Currency::Simnet, Some(2_000_000)).to_string();
+		for network in [Network::Regtest, Network::Signet] {
+			assert_eq!(
+				PaymentInstructions::parse(&invoice, network, &DummyHrnResolver, false).await,
+				Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(Currency::Simnet))),
+				"{network}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_testnet_invoice_is_of_either_testnet() {
+		let invoice = unexpired_invoice_of(Currency::BitcoinTestnet, Some(2_000_000));
+		for network in [Network::Testnet, Network::Testnet4] {
+			let parsed =
+				PaymentInstructions::parse(&invoice.to_string(), network, &DummyHrnResolver, false)
+					.await;
+			let PaymentInstructions::FixedAmount(fixed) = parsed.unwrap() else {
+				panic!("{network}: an invoice with an amount is fixed-amount")
+			};
+			assert_eq!(
+				fixed.methods(),
+				&[PaymentMethod::LightningBolt11(invoice.clone())],
+				"{network}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn wrong_network_names_the_offers_chains() {
+		let chains = Offer::from_str(SAMPLE_OFFER).unwrap().chains();
+		for instructions in [String::from(SAMPLE_OFFER), format!("bitcoin:?lno={SAMPLE_OFFER}")] {
+			assert_eq!(
+				parse_mainnet(&instructions).await,
+				Err(ParseError::WrongNetwork(OtherNetwork::Bolt12(chains.clone()))),
+				"{instructions}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn wrong_network_names_the_address() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let unchecked = Address::from_str(addr).unwrap();
+		for instructions in
+			[String::from(addr), format!("bitcoin:{addr}"), format!("bitcoin:?bc={addr}")]
+		{
+			assert_eq!(
+				PaymentInstructions::parse(
+					&instructions,
+					Network::Signet,
+					&DummyHrnResolver,
+					false
+				)
+				.await,
+				Err(ParseError::WrongNetwork(OtherNetwork::OnChain(unchecked.clone()))),
+				"{instructions}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn wrong_network_names_a_mainnet_bark_address() {
+		let addr = "ark1pwh9vsmezqqpharv69q4z8m6x364d5m5prnmcalcalq9pdmzw0y7mpveck4pcfhezqypczkrrj3lkx5ue4qrf4jc7ztpt9htdttmh2judhqnu7aue8p0y9mqkr4cf5";
+		for instructions in [String::from(addr), format!("bitcoin:?ark={addr}")] {
+			assert_eq!(
+				PaymentInstructions::parse(
+					&instructions,
+					Network::Signet,
+					&DummyHrnResolver,
+					false
+				)
+				.await,
+				Err(ParseError::WrongNetwork(OtherNetwork::Bark { testnet: false })),
+				"{instructions}"
+			);
+		}
+	}
+
+	/// A mainnet invoice that is not expired, for `amt_msat` if given.
+	fn unexpired_invoice(amt_msat: Option<u64>) -> Bolt11Invoice {
+		unexpired_invoice_of(Currency::Bitcoin, amt_msat)
+	}
+
+	fn unexpired_invoice_of(currency: Currency, amt_msat: Option<u64>) -> Bolt11Invoice {
+		use bitcoin::secp256k1::{Secp256k1, SecretKey};
+		use lightning::types::payment::{PaymentHash, PaymentSecret};
+		use lightning_invoice::InvoiceBuilder;
+
+		let secp = Secp256k1::new();
+		let key = SecretKey::from_slice(&[42; 32]).unwrap();
+		let builder = InvoiceBuilder::new(currency)
+			.description(String::new())
+			.payment_hash(PaymentHash([1; 32]))
+			.payment_secret(PaymentSecret([2; 32]))
+			.duration_since_epoch(Duration::from_secs(1_700_000_000))
+			.expiry_time(Duration::from_secs(u32::MAX.into()))
+			.min_final_cltv_expiry_delta(144);
+		let sign = |hash: &_| secp.sign_ecdsa_recoverable(hash, &key);
+		match amt_msat {
+			Some(amt_msat) => builder.amount_milli_satoshis(amt_msat).build_signed(sign),
+			None => builder.build_signed(sign),
+		}
+		.unwrap()
+	}
+
+	async fn parse_mainnet(instructions: &str) -> Result<PaymentInstructions, ParseError> {
+		PaymentInstructions::parse(instructions, Network::Bitcoin, &DummyHrnResolver, false).await
 	}
 
 	#[cfg(not(feature = "std"))]
