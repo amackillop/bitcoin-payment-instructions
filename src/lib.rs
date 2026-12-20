@@ -904,6 +904,23 @@ fn parse_resolved_instructions(
 				return Err(ParseError::UnknownPaymentInstructions);
 			}
 
+			// BIP 321's "BOLT 11 invoice with a fallback to on-chain payments" gives the address no
+			// amount of its own: it is for the invoice's, rounded up as for an invoice's fallbacks.
+			let has_onchain = methods.iter().any(|m| matches!(m, PaymentMethod::OnChain(_)));
+			if onchain_amt.is_none() && has_onchain {
+				let bolt11_amt_msat = methods.iter().find_map(|method| match method {
+					PaymentMethod::LightningBolt11(invoice) => invoice.amount_milli_satoshis(),
+					_ => None,
+				});
+				if let Some(amt_msat) = bolt11_amt_msat {
+					let err = "BOLT 11 invoice required an amount greater than 21M BTC";
+					onchain_amt = Some(
+						Amount::from_sats(amt_msat.div_ceil(1000))
+							.map_err(|_| ParseError::InvalidInstructions(err))?,
+					);
+				}
+			}
+
 			let mut min_amt = Amount::MAX;
 			let mut max_amt = Amount::ZERO;
 			let mut ln_amt = None;
@@ -1290,7 +1307,6 @@ mod tests {
 	const SAMPLE_LNURL_FALLBACK_WITH_BOTH: &str = "https://service.com/giftcard/redeem?id=123&lightning=LNURL1DP68GURN8GHJ7MRWW4EXCTNDW46XJMNEDEJHGTNRDAKJ7TNHV4KXCTTTDEHHWM30D3H82UNVWQHHYETXW4HXG0AH8NK&extra=my_extra_param#extra2=another_extra_param";
 
 	const SAMPLE_BIP21_WITH_INVOICE: &str = "bitcoin:BC1QYLH3U67J673H6Y6ALV70M0PL2YZ53TZHVXGG7U?amount=0.00001&label=sbddesign%3A%20For%20lunch%20Tuesday&message=For%20lunch%20Tuesday&lightning=LNBC10U1P3PJ257PP5YZTKWJCZ5FTL5LAXKAV23ZMZEKAW37ZK6KMV80PK4XAEV5QHTZ7QDPDWD3XGER9WD5KWM36YPRX7U3QD36KUCMGYP282ETNV3SHJCQZPGXQYZ5VQSP5USYC4LK9CHSFP53KVCNVQ456GANH60D89REYKDNGSMTJ6YW3NHVQ9QYYSSQJCEWM5CJWZ4A6RFJX77C490YCED6PEMK0UPKXHY89CMM7SCT66K8GNEANWYKZGDRWRFJE69H9U5U0W57RRCSYSAS7GADWMZXC8C6T0SPJAZUP6";
-	#[cfg(not(feature = "std"))]
 	const SAMPLE_BIP21_WITH_INVOICE_ADDR: &str = "bc1qylh3u67j673h6y6alv70m0pl2yz53tzhvxgg7u";
 	#[cfg(not(feature = "std"))]
 	const SAMPLE_BIP21_WITH_INVOICE_INVOICE: &str = "lnbc10u1p3pj257pp5yztkwjcz5ftl5laxkav23zmzekaw37zk6kmv80pk4xaev5qhtz7qdpdwd3xger9wd5kwm36yprx7u3qd36kucmgyp282etnv3shjcqzpgxqyz5vqsp5usyc4lk9chsfp53kvcnvq456ganh60d89reykdngsmtj6yw3nhvq9qyyssqjcewm5cjwz4a6rfjx77c490yced6pemk0upkxhy89cmm7sct66k8gneanwykzgdrwrfje69h9u5u0w57rrcsysas7gadwmzxc8c6t0spjazup6";
@@ -1706,6 +1722,103 @@ mod tests {
 		assert!(matches!(
 			PaymentInstructions::parse(&uri, Network::Signet, &DummyHrnResolver, false).await,
 			Err(ParseError::InvalidInstructions(_))
+		));
+	}
+
+	/// A mainnet invoice that is not expired, for `amt_msat` if given.
+	fn unexpired_invoice(amt_msat: Option<u64>) -> Bolt11Invoice {
+		use bitcoin::secp256k1::{Secp256k1, SecretKey};
+		use lightning::types::payment::{PaymentHash, PaymentSecret};
+		use lightning_invoice::{Currency, InvoiceBuilder};
+
+		let secp = Secp256k1::new();
+		let key = SecretKey::from_slice(&[42; 32]).unwrap();
+		let builder = InvoiceBuilder::new(Currency::Bitcoin)
+			.description(String::new())
+			.payment_hash(PaymentHash([1; 32]))
+			.payment_secret(PaymentSecret([2; 32]))
+			.duration_since_epoch(Duration::from_secs(1_700_000_000))
+			.expiry_time(Duration::from_secs(u32::MAX.into()))
+			.min_final_cltv_expiry_delta(144);
+		let sign = |hash: &_| secp.sign_ecdsa_recoverable(hash, &key);
+		match amt_msat {
+			Some(amt_msat) => builder.amount_milli_satoshis(amt_msat).build_signed(sign),
+			None => builder.build_signed(sign),
+		}
+		.unwrap()
+	}
+
+	async fn parse_mainnet(instructions: &str) -> Result<PaymentInstructions, ParseError> {
+		PaymentInstructions::parse(instructions, Network::Bitcoin, &DummyHrnResolver, false).await
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_address_without_amount_takes_the_invoices() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let invoice = unexpired_invoice(Some(2_000_000)).to_string();
+		let uris = [
+			format!("bitcoin:{addr}?lightning={invoice}"),
+			format!("bitcoin:?bc={addr}&lightning={invoice}"),
+			format!("BITCOIN:{}?LIGHTNING={}", addr.to_uppercase(), invoice.to_uppercase()),
+		];
+		let expected_amount = Amount::from_sats(2_000).unwrap();
+		for uri in uris {
+			let parsed = match parse_mainnet(&uri).await {
+				Ok(PaymentInstructions::FixedAmount(parsed)) => parsed,
+				other => panic!("{uri}: {other:?}"),
+			};
+			assert_eq!(parsed.ln_payment_amount(), Some(expected_amount), "{uri}");
+			assert_eq!(parsed.onchain_payment_amount(), Some(expected_amount), "{uri}");
+			assert_eq!(parsed.methods().len(), 2, "{uri}");
+			assert!(matches!(parsed.methods()[0], PaymentMethod::OnChain(_)), "{uri}");
+			assert!(matches!(parsed.methods()[1], PaymentMethod::LightningBolt11(_)), "{uri}");
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_address_rounds_the_invoice_amount_up_to_whole_sats() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let invoice = unexpired_invoice(Some(1_500));
+		let parsed = match parse_mainnet(&format!("bitcoin:{addr}?lightning={invoice}")).await {
+			Ok(PaymentInstructions::FixedAmount(parsed)) => parsed,
+			other => panic!("{other:?}"),
+		};
+		assert_eq!(parsed.ln_payment_amount(), Some(Amount::from_milli_sats(1_500).unwrap()));
+		assert_eq!(parsed.onchain_payment_amount(), Some(Amount::from_sats(2).unwrap()));
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_address_beside_an_amountless_invoice_stays_configurable() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let invoice = unexpired_invoice(None);
+		let parsed = parse_mainnet(&format!("bitcoin:{addr}?lightning={invoice}")).await;
+		match parsed {
+			Ok(PaymentInstructions::ConfigurableAmount(parsed)) => {
+				assert_eq!(parsed.min_amt(), None);
+				assert_eq!(parsed.max_amt(), None);
+			},
+			other => panic!("{other:?}"),
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_address_beside_an_offer_with_an_amount_is_inconsistent() {
+		let addr = "tb1p0vztr8q25czuka5u4ta5pqu0h8dxkf72mam89cpg4tg40fm8wgmqp3gv99";
+		let uri = format!("bitcoin:{addr}?lno={SAMPLE_OFFER}");
+		assert!(matches!(
+			PaymentInstructions::parse(&uri, Network::Signet, &DummyHrnResolver, false).await,
+			Err(ParseError::InconsistentInstructions(_))
+		));
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_invoices_of_different_amounts_are_inconsistent() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let first = unexpired_invoice(Some(2_000_000));
+		let second = unexpired_invoice(Some(3_000_000));
+		assert!(matches!(
+			parse_mainnet(&format!("bitcoin:{addr}?lightning={first}&lightning={second}")).await,
+			Err(ParseError::InconsistentInstructions(_))
 		));
 	}
 
