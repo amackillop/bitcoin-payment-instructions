@@ -42,6 +42,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use bitcoin::address::NetworkUnchecked;
+use bitcoin::constants::ChainHash;
 use bitcoin::{address, Address, Network};
 use core::time::Duration;
 use lightning::offers::offer::{self, Offer};
@@ -509,8 +511,9 @@ pub enum ParseError {
 	InvalidCashu(cashu::Error),
 	/// An invalid lnurl was encountered
 	InvalidLnurl(&'static str),
-	/// The payment instructions encoded instructions for a network other than the one specified.
-	WrongNetwork,
+	/// The payment instructions encoded instructions for a network other than the one specified,
+	/// as the contained [`OtherNetwork`] describes.
+	WrongNetwork(OtherNetwork),
 	/// Different parts of the payment instructions were inconsistent.
 	///
 	/// A developer-readable error string is provided, though you may or may not wish to provide
@@ -529,6 +532,24 @@ pub enum ParseError {
 	HrnResolutionError(&'static str),
 	/// The payment instructions have expired and are no longer payable.
 	InstructionsExpired,
+}
+
+/// An instruction for a network other than the one the payment instructions were parsed for, and
+/// the network(s) it is for.
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
+pub enum OtherNetwork {
+	/// A BOLT 11 invoice, for the given network (from its currency).
+	Bolt11(Network),
+	/// A BOLT 12 offer, for the given chains.
+	Bolt12(Vec<ChainHash>),
+	/// An on-chain address; one encoding can be valid on several networks.
+	OnChain(Address<NetworkUnchecked>),
+	/// A Bark address, for the test networks if `testnet` (`tark`), otherwise for mainnet (`ark`).
+	Bark {
+		/// Whether the address uses Bark's test-network HRP.
+		testnet: bool,
+	},
 }
 
 fn check_expiry(_expiry: Duration) -> Result<(), ParseError> {
@@ -553,7 +574,7 @@ fn instructions_from_bolt11(
 	invoice: Bolt11Invoice, network: Network,
 ) -> Result<(Option<String>, Bolt11Amounts, impl Iterator<Item = PaymentMethod>), ParseError> {
 	if invoice.network() != network {
-		return Err(ParseError::WrongNetwork);
+		return Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(invoice.network())));
 	}
 	if let Some(expiry) = invoice.expires_at() {
 		check_expiry(expiry)?;
@@ -595,7 +616,7 @@ fn instructions_from_bolt11(
 
 fn check_offer(offer: Offer, net: Network) -> Result<(Option<String>, PaymentMethod), ParseError> {
 	if !offer.supports_chain(net.chain_hash()) {
-		return Err(ParseError::WrongNetwork);
+		return Err(ParseError::WrongNetwork(OtherNetwork::Bolt12(offer.chains())));
 	}
 	if let Some(expiry) = offer.absolute_expiry() {
 		check_expiry(expiry)?;
@@ -608,6 +629,24 @@ fn check_offer(offer: Offer, net: Network) -> Result<(Option<String>, PaymentMet
 		}
 	}
 	Ok((description, PaymentMethod::LightningBolt12(offer)))
+}
+
+fn require_onchain_network(
+	addr: Address<NetworkUnchecked>, network: Network,
+) -> Result<Address, ParseError> {
+	if addr.is_valid_for_network(network) {
+		Ok(addr.assume_checked())
+	} else {
+		Err(ParseError::WrongNetwork(OtherNetwork::OnChain(addr)))
+	}
+}
+
+fn require_bark_network(
+	addr: ark::BarkAddress, network: Network,
+) -> Result<ark::BarkAddress, ParseError> {
+	let testnet = addr.is_testnet();
+	addr.require_network(network)
+		.map_err(|_| ParseError::WrongNetwork(OtherNetwork::Bark { testnet }))
 }
 
 // What str.split_once() should do...
@@ -696,7 +735,7 @@ fn parse_resolved_instructions(
 		let mut pop_callback = None;
 		if !body.is_empty() {
 			let addr = Address::from_str(body).map_err(ParseError::InvalidOnChain)?;
-			let address = addr.require_network(network).map_err(|_| ParseError::WrongNetwork)?;
+			let address = require_onchain_network(addr, network)?;
 			methods.push(PaymentMethod::OnChain(address));
 		}
 		if let Some(params) = params {
@@ -717,8 +756,7 @@ fn parse_resolved_instructions(
 						}
 						let addr = Address::from_str(address_string)
 							.map_err(ParseError::InvalidOnChain)?;
-						let address =
-							addr.require_network(network).map_err(|_| ParseError::WrongNetwork)?;
+						let address = require_onchain_network(addr, network)?;
 						methods.push(PaymentMethod::OnChain(address));
 					} else {
 						let err = "BIP 321 bitcoin: URI contained a bc (Segwit address) instruction without a value";
@@ -751,8 +789,7 @@ fn parse_resolved_instructions(
 						}
 						let addr = ark::BarkAddress::from_str(address_string)
 							.map_err(ParseError::InvalidArk)?;
-						let address =
-							addr.require_network(network).map_err(|_| ParseError::WrongNetwork)?;
+						let address = require_bark_network(addr, network)?;
 						methods.push(PaymentMethod::Bark(address));
 					} else {
 						let err =
@@ -1050,7 +1087,7 @@ fn parse_resolved_instructions(
 			}))
 		}
 	} else if let Ok(addr) = Address::from_str(instructions) {
-		let address = addr.require_network(network).map_err(|_| ParseError::WrongNetwork)?;
+		let address = require_onchain_network(addr, network)?;
 		Ok(PaymentInstructions::ConfigurableAmount(ConfigurableAmountPaymentInstructions {
 			inner: PaymentInstructionsImpl {
 				description: None,
@@ -1066,7 +1103,7 @@ fn parse_resolved_instructions(
 			},
 		}))
 	} else if let Ok(addr) = ark::BarkAddress::from_str(instructions) {
-		let address = addr.require_network(network).map_err(|_| ParseError::WrongNetwork)?;
+		let address = require_bark_network(addr, network)?;
 		Ok(PaymentInstructions::ConfigurableAmount(ConfigurableAmountPaymentInstructions {
 			inner: PaymentInstructionsImpl {
 				description: None,
@@ -1436,7 +1473,7 @@ mod tests {
 		}
 		assert!(matches!(
 			PaymentInstructions::parse(addr_str, Network::Bitcoin, &DummyHrnResolver, false).await,
-			Err(ParseError::WrongNetwork)
+			Err(ParseError::WrongNetwork(OtherNetwork::Bark { testnet: true }))
 		));
 	}
 
@@ -1710,7 +1747,7 @@ mod tests {
 
 		assert!(matches!(
 			PaymentInstructions::parse(&uri, Network::Bitcoin, &DummyHrnResolver, false).await,
-			Err(ParseError::WrongNetwork)
+			Err(ParseError::WrongNetwork(OtherNetwork::Bark { testnet: true }))
 		));
 	}
 
@@ -1723,6 +1760,79 @@ mod tests {
 			PaymentInstructions::parse(&uri, Network::Signet, &DummyHrnResolver, false).await,
 			Err(ParseError::InvalidInstructions(_))
 		));
+	}
+
+	#[tokio::test]
+	async fn wrong_network_names_the_invoices_network() {
+		let invoice = unexpired_invoice(Some(2_000_000)).to_string();
+		for instructions in [
+			invoice.clone(),
+			format!("lightning:{invoice}"),
+			format!("bitcoin:?lightning={invoice}"),
+		] {
+			assert_eq!(
+				PaymentInstructions::parse(
+					&instructions,
+					Network::Signet,
+					&DummyHrnResolver,
+					false
+				)
+				.await,
+				Err(ParseError::WrongNetwork(OtherNetwork::Bolt11(Network::Bitcoin))),
+				"{instructions}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn wrong_network_names_the_offers_chains() {
+		let chains = Offer::from_str(SAMPLE_OFFER).unwrap().chains();
+		for instructions in [String::from(SAMPLE_OFFER), format!("bitcoin:?lno={SAMPLE_OFFER}")] {
+			assert_eq!(
+				parse_mainnet(&instructions).await,
+				Err(ParseError::WrongNetwork(OtherNetwork::Bolt12(chains.clone()))),
+				"{instructions}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn wrong_network_names_the_address() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let unchecked = Address::from_str(addr).unwrap();
+		for instructions in
+			[String::from(addr), format!("bitcoin:{addr}"), format!("bitcoin:?bc={addr}")]
+		{
+			assert_eq!(
+				PaymentInstructions::parse(
+					&instructions,
+					Network::Signet,
+					&DummyHrnResolver,
+					false
+				)
+				.await,
+				Err(ParseError::WrongNetwork(OtherNetwork::OnChain(unchecked.clone()))),
+				"{instructions}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn wrong_network_names_a_mainnet_bark_address() {
+		let addr = "ark1pwh9vsmezqqpharv69q4z8m6x364d5m5prnmcalcalq9pdmzw0y7mpveck4pcfhezqypczkrrj3lkx5ue4qrf4jc7ztpt9htdttmh2judhqnu7aue8p0y9mqkr4cf5";
+		for instructions in [String::from(addr), format!("bitcoin:?ark={addr}")] {
+			assert_eq!(
+				PaymentInstructions::parse(
+					&instructions,
+					Network::Signet,
+					&DummyHrnResolver,
+					false
+				)
+				.await,
+				Err(ParseError::WrongNetwork(OtherNetwork::Bark { testnet: false })),
+				"{instructions}"
+			);
+		}
 	}
 
 	/// A mainnet invoice that is not expired, for `amt_msat` if given.
