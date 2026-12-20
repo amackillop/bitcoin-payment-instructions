@@ -1190,7 +1190,7 @@ impl PaymentInstructions {
 					))
 				},
 			}
-		} else if uri_proto.eq_ignore_ascii_case("bitcoin:") {
+		} else if uri_proto.eq_ignore_ascii_case("bitcoin") {
 			// If it looks like a BIP 353 URI, jump straight to parsing it and ignore any LNURL
 			// overrides.
 			parse_resolved_instructions(instructions, network, supports_pops, None, None)
@@ -1276,7 +1276,6 @@ mod tests {
 	const SAMPLE_LNURL_PLAINTEXT_HTTP: &str =
 		"LNURL1DP68GUP69UHK27RPD4CXCEFWVDHK6TEWWAJKCMPDDDHX7AMW9AKXUATJD3CZ7AR9WD6QXQHN6Q";
 
-	#[cfg(feature = "http")]
 	const SAMPLE_LNURL: &str = "LNURL1DP68GURN8GHJ7MRWW4EXCTNDW46XJMNEDEJHGTNRDAKJ7TNHV4KXCTTTDEHHWM30D3H82UNVWQHHYETXW4HXG0AH8NK";
 	#[cfg(feature = "http")]
 	const SAMPLE_LNURL_LN_PREFIX: &str = "lightning:LNURL1DP68GURN8GHJ7MRWW4EXCTNDW46XJMNEDEJHGTNRDAKJ7TNHV4KXCTTTDEHHWM30D3H82UNVWQHHYETXW4HXG0AH8NK";
@@ -1290,7 +1289,6 @@ mod tests {
 	const SAMPLE_LNURL_FALLBACK_WITH_BOTH: &str = "https://service.com/giftcard/redeem?id=123&lightning=LNURL1DP68GURN8GHJ7MRWW4EXCTNDW46XJMNEDEJHGTNRDAKJ7TNHV4KXCTTTDEHHWM30D3H82UNVWQHHYETXW4HXG0AH8NK&extra=my_extra_param#extra2=another_extra_param";
 
 	const SAMPLE_BIP21_WITH_INVOICE: &str = "bitcoin:BC1QYLH3U67J673H6Y6ALV70M0PL2YZ53TZHVXGG7U?amount=0.00001&label=sbddesign%3A%20For%20lunch%20Tuesday&message=For%20lunch%20Tuesday&lightning=LNBC10U1P3PJ257PP5YZTKWJCZ5FTL5LAXKAV23ZMZEKAW37ZK6KMV80PK4XAEV5QHTZ7QDPDWD3XGER9WD5KWM36YPRX7U3QD36KUCMGYP282ETNV3SHJCQZPGXQYZ5VQSP5USYC4LK9CHSFP53KVCNVQ456GANH60D89REYKDNGSMTJ6YW3NHVQ9QYYSSQJCEWM5CJWZ4A6RFJX77C490YCED6PEMK0UPKXHY89CMM7SCT66K8GNEANWYKZGDRWRFJE69H9U5U0W57RRCSYSAS7GADWMZXC8C6T0SPJAZUP6";
-	#[cfg(not(feature = "std"))]
 	const SAMPLE_BIP21_WITH_INVOICE_ADDR: &str = "bc1qylh3u67j673h6y6alv70m0pl2yz53tzhvxgg7u";
 	#[cfg(not(feature = "std"))]
 	const SAMPLE_BIP21_WITH_INVOICE_INVOICE: &str = "lnbc10u1p3pj257pp5yztkwjcz5ftl5laxkav23zmzekaw37zk6kmv80pk4xaev5qhtz7qdpdwd3xger9wd5kwm36yprx7u3qd36kucmgyp282etnv3shjcqzpgxqyz5vqsp5usyc4lk9chsfp53kvcnvq456ganh60d89reykdngsmtj6yw3nhvq9qyyssqjcewm5cjwz4a6rfjx77c490yced6pemk0upkxhy89cmm7sct66k8gneanwykzgdrwrfje69h9u5u0w57rrcsysas7gadwmzxc8c6t0spjazup6";
@@ -1707,6 +1705,96 @@ mod tests {
 			PaymentInstructions::parse(&uri, Network::Signet, &DummyHrnResolver, false).await,
 			Err(ParseError::InvalidInstructions(_))
 		));
+	}
+
+	/// A mainnet invoice that is not expired, for `amt_msat` if given.
+	fn unexpired_invoice(amt_msat: Option<u64>) -> Bolt11Invoice {
+		use bitcoin::secp256k1::{Secp256k1, SecretKey};
+		use lightning::types::payment::{PaymentHash, PaymentSecret};
+		use lightning_invoice::{Currency, InvoiceBuilder};
+
+		let secp = Secp256k1::new();
+		let key = SecretKey::from_slice(&[42; 32]).unwrap();
+		let builder = InvoiceBuilder::new(Currency::Bitcoin)
+			.description(String::new())
+			.payment_hash(PaymentHash([1; 32]))
+			.payment_secret(PaymentSecret([2; 32]))
+			.duration_since_epoch(Duration::from_secs(1_700_000_000))
+			.expiry_time(Duration::from_secs(u32::MAX.into()))
+			.min_final_cltv_expiry_delta(144);
+		let sign = |hash: &_| secp.sign_ecdsa_recoverable(hash, &key);
+		match amt_msat {
+			Some(amt_msat) => builder.amount_milli_satoshis(amt_msat).build_signed(sign),
+			None => builder.build_signed(sign),
+		}
+		.unwrap()
+	}
+
+	async fn parse_mainnet(instructions: &str) -> Result<PaymentInstructions, ParseError> {
+		PaymentInstructions::parse(instructions, Network::Bitcoin, &DummyHrnResolver, false).await
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_with_an_lnurl_beside_the_invoice_takes_the_invoice() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let invoice = unexpired_invoice(Some(2_000_000));
+		let upper = invoice.to_string().to_uppercase();
+		let uris = [
+			format!("bitcoin:?lightning={invoice}&label={SAMPLE_LNURL}"),
+			format!("bitcoin:{addr}?amount=0.00002&lightning={invoice}&message={SAMPLE_LNURL}"),
+			format!("BITCOIN:?LIGHTNING={upper}&LABEL={SAMPLE_LNURL}"),
+		];
+		for uri in uris {
+			let parsed = match parse_mainnet(&uri).await {
+				Ok(PaymentInstructions::FixedAmount(parsed)) => parsed,
+				other => panic!("{uri}: {other:?}"),
+			};
+			let bolt11 = |method: &PaymentMethod| match method {
+				PaymentMethod::LightningBolt11(found) => *found == invoice,
+				_ => false,
+			};
+			assert!(parsed.methods().iter().any(bolt11), "{uri}");
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_ignores_an_lnurl_parameter() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let uri = format!("bitcoin:{addr}?lnurl={SAMPLE_LNURL}");
+		let parsed = match parse_mainnet(&uri).await {
+			Ok(PaymentInstructions::ConfigurableAmount(parsed)) => parsed,
+			other => panic!("{other:?}"),
+		};
+		let methods: Vec<_> = parsed.methods().collect();
+		assert!(matches!(
+			methods[..],
+			[PossiblyResolvedPaymentMethod::Resolved(PaymentMethod::OnChain(_))]
+		));
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_with_only_an_lnurl_parameter_has_no_method() {
+		for uri in
+			[format!("bitcoin:?lnurl={SAMPLE_LNURL}"), format!("bitcoin:?label={SAMPLE_LNURL}")]
+		{
+			let refused = parse_mainnet(&uri).await.err();
+			assert_eq!(refused, Some(ParseError::UnknownPaymentInstructions), "{uri}");
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_with_an_lnurl_as_lightning_is_an_invalid_bolt11() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let uris = [
+			format!("bitcoin:?lightning={SAMPLE_LNURL}"),
+			format!("bitcoin:{addr}?lightning={SAMPLE_LNURL}"),
+		];
+		for uri in uris {
+			assert!(
+				matches!(parse_mainnet(&uri).await, Err(ParseError::InvalidBolt11(_))),
+				"{uri}"
+			);
+		}
 	}
 
 	#[cfg(not(feature = "std"))]
