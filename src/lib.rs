@@ -1254,7 +1254,7 @@ impl PaymentInstructions {
 					))
 				},
 			}
-		} else if uri_proto.eq_ignore_ascii_case("bitcoin:") {
+		} else if uri_proto.eq_ignore_ascii_case("bitcoin") {
 			// If it looks like a BIP 353 URI, jump straight to parsing it and ignore any LNURL
 			// overrides.
 			parse_resolved_instructions(instructions, network, supports_pops, None, None)
@@ -1340,7 +1340,6 @@ mod tests {
 	const SAMPLE_LNURL_PLAINTEXT_HTTP: &str =
 		"LNURL1DP68GUP69UHK27RPD4CXCEFWVDHK6TEWWAJKCMPDDDHX7AMW9AKXUATJD3CZ7AR9WD6QXQHN6Q";
 
-	#[cfg(feature = "http")]
 	const SAMPLE_LNURL: &str = "LNURL1DP68GURN8GHJ7MRWW4EXCTNDW46XJMNEDEJHGTNRDAKJ7TNHV4KXCTTTDEHHWM30D3H82UNVWQHHYETXW4HXG0AH8NK";
 	#[cfg(feature = "http")]
 	const SAMPLE_LNURL_LN_PREFIX: &str = "lightning:LNURL1DP68GURN8GHJ7MRWW4EXCTNDW46XJMNEDEJHGTNRDAKJ7TNHV4KXCTTTDEHHWM30D3H82UNVWQHHYETXW4HXG0AH8NK";
@@ -2021,6 +2020,59 @@ mod tests {
 		let uri = format!("bitcoin:?amount=0.00001&lno={offer}");
 		let refused = parse_mainnet(&uri).await.err();
 		assert_eq!(refused, Some(ParseError::InconsistentInstructions(WHY_AMOUNTLESS)));
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_with_an_lnurl_beside_the_invoice_takes_the_invoice() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let invoice = unexpired_invoice(Some(2_000_000));
+		let upper = invoice.to_string().to_uppercase();
+		let uris = [
+			format!("bitcoin:?lightning={invoice}&label={SAMPLE_LNURL}"),
+			format!("bitcoin:{addr}?lightning={invoice}&message={SAMPLE_LNURL}"),
+			format!("BITCOIN:?LIGHTNING={upper}&LABEL={SAMPLE_LNURL}"),
+		];
+		for uri in uris {
+			let parsed = match parse_mainnet(&uri).await {
+				Ok(PaymentInstructions::FixedAmount(parsed)) => parsed,
+				other => panic!("{uri}: {other:?}"),
+			};
+			let bolt11 = |method: &PaymentMethod| match method {
+				PaymentMethod::LightningBolt11(found) => *found == invoice,
+				_ => false,
+			};
+			assert!(parsed.methods().iter().any(bolt11), "{uri}");
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_ignores_an_lnurl_parameter() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let uri = format!("bitcoin:{addr}?lnurl={SAMPLE_LNURL}");
+		let parsed = match parse_mainnet(&uri).await {
+			Ok(PaymentInstructions::ConfigurableAmount(parsed)) => parsed,
+			other => panic!("{other:?}"),
+		};
+		let methods: Vec<_> = parsed.methods().collect();
+		assert!(matches!(
+			methods[..],
+			[PossiblyResolvedPaymentMethod::Resolved(PaymentMethod::OnChain(_))]
+		));
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_with_an_lnurl_as_lightning_is_an_invalid_bolt11() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let uris = [
+			format!("bitcoin:?lightning={SAMPLE_LNURL}"),
+			format!("bitcoin:{addr}?lightning={SAMPLE_LNURL}"),
+		];
+		for uri in uris {
+			assert!(
+				matches!(parse_mainnet(&uri).await, Err(ParseError::InvalidBolt11(_))),
+				"{uri}"
+			);
+		}
 	}
 
 	#[cfg(not(feature = "std"))]
