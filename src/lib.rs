@@ -728,6 +728,17 @@ fn test_un_percent_encode() {
 	assert!(un_percent_encode("42%g2").is_err());
 }
 
+/// `instructions` without its fragment if it is a `bitcoin:` URI: BIP 321 URIs follow RFC 3986,
+/// whose query ends at the first `#` (section 3.4).
+fn without_bitcoin_fragment(instructions: &str) -> &str {
+	let bitcoin_uri = instructions.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("bitcoin:"));
+	if bitcoin_uri {
+		split_once(instructions, '#').0
+	} else {
+		instructions
+	}
+}
+
 /// A BIP 321 query parameter's key as it is compared: RFC 3986 section 2.3 makes a
 /// percent-escaped unreserved character equivalent to the character, so it is decoded, while any
 /// other escape is kept as written.
@@ -770,6 +781,7 @@ fn parse_resolved_instructions(
 	instructions: &str, network: Network, supports_proof_of_payment_callbacks: bool,
 	hrn: Option<HumanReadableName>, hrn_proof: Option<Vec<u8>>,
 ) -> Result<PaymentInstructions, ParseError> {
+	let instructions = without_bitcoin_fragment(instructions);
 	let (uri_proto, uri_suffix) = split_once(instructions, ':');
 
 	if uri_proto.eq_ignore_ascii_case("bitcoin") {
@@ -1265,6 +1277,7 @@ impl PaymentInstructions {
 		supports_proof_of_payment_callbacks: bool,
 	) -> Result<PaymentInstructions, ParseError> {
 		let supports_pops = supports_proof_of_payment_callbacks;
+		let instructions = without_bitcoin_fragment(instructions);
 		let (uri_proto, _uri_suffix) = split_once(instructions, ':');
 
 		if let Ok(hrn) = HumanReadableName::from_encoded(instructions) {
@@ -2076,6 +2089,120 @@ mod tests {
 		let uri = format!("bitcoin:?amount=0.00001&lno={offer}");
 		let refused = parse_mainnet(&uri).await.err();
 		assert_eq!(refused, Some(ParseError::InconsistentInstructions(WHY_AMOUNTLESS)));
+	}
+
+	/// A resolver that counts its calls and resolves every name over DNSSEC to `uri`.
+	struct CountingResolver {
+		uri: String,
+		hrns: core::sync::atomic::AtomicUsize,
+		lnurls: core::sync::atomic::AtomicUsize,
+	}
+
+	impl CountingResolver {
+		fn new(uri: String) -> Self {
+			Self { uri, hrns: Default::default(), lnurls: Default::default() }
+		}
+
+		fn calls(&self) -> (usize, usize) {
+			use core::sync::atomic::Ordering::Relaxed;
+			(self.hrns.load(Relaxed), self.lnurls.load(Relaxed))
+		}
+	}
+
+	impl HrnResolver for CountingResolver {
+		fn resolve_hrn<'a>(
+			&'a self, _: &'a HumanReadableName,
+		) -> crate::hrn_resolution::HrnResolutionFuture<'a> {
+			self.hrns.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+			let result = self.uri.clone();
+			alloc::boxed::Box::pin(async move { Ok(HrnResolution::DNSSEC { proof: None, result }) })
+		}
+
+		fn resolve_lnurl<'a>(
+			&'a self, _: &'a str,
+		) -> crate::hrn_resolution::HrnResolutionFuture<'a> {
+			self.lnurls.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+			alloc::boxed::Box::pin(async { Err("LNURL resolution not supported") })
+		}
+
+		fn resolve_lnurl_to_invoice<'a>(
+			&'a self, _: String, _: Amount, _: [u8; 32],
+		) -> crate::hrn_resolution::LNURLResolutionFuture<'a> {
+			alloc::boxed::Box::pin(async { Err("LNURL resolution not supported") })
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_ignores_the_fragment() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let invoice = unexpired_invoice(Some(2_000_000));
+		let two_thousand = Some(Amount::from_sats(2_000).unwrap());
+		let onchain_only = [
+			(
+				format!("bitcoin:{addr}?amount=0.00002&label=shop#&lightning={invoice}"),
+				two_thousand,
+			),
+			(format!("bitcoin:{addr}?amount=0.00002&label=#&lightning={invoice}"), two_thousand),
+			(
+				format!("BITCOIN:{addr}?AMOUNT=0.00002&LABEL=SHOP#&LIGHTNING={invoice}"),
+				two_thousand,
+			),
+			(format!("bitcoin:{addr}#{SAMPLE_LNURL}"), None),
+			(format!("bitcoin:{addr}#x"), None),
+		];
+		for (uri, amount) in onchain_only {
+			let resolver = CountingResolver::new(String::new());
+			let parsed = PaymentInstructions::parse(&uri, Network::Bitcoin, &resolver, false).await;
+			let methods = parsed.as_ref().map(|parsed| &parsed.inner().methods[..]);
+			assert!(matches!(methods, Ok([PaymentMethod::OnChain(_)])), "{uri}: {parsed:?}");
+			let onchain_amt = parsed.as_ref().map(|parsed| parsed.inner().onchain_amt);
+			assert_eq!(onchain_amt, Ok(amount), "{uri}");
+			assert_eq!(resolver.calls(), (0, 0), "{uri}");
+		}
+
+		for uri in [
+			format!("bitcoin:?label=shop#&lightning={invoice}"),
+			format!("bitcoin:?amount=0.00002&label=#&lightning={invoice}"),
+		] {
+			let resolver = CountingResolver::new(String::new());
+			let parsed = PaymentInstructions::parse(&uri, Network::Bitcoin, &resolver, false).await;
+			assert_eq!(parsed.err(), Some(ParseError::UnknownPaymentInstructions), "{uri}");
+			assert_eq!(resolver.calls(), (0, 0), "{uri}");
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_353_ignores_the_resolved_uris_fragment() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let invoice = unexpired_invoice(Some(2_000_000));
+		let resolver = CountingResolver::new(format!(
+			"bitcoin:{addr}?amount=0.00002&label=shop#&lightning={invoice}"
+		));
+		let parsed =
+			PaymentInstructions::parse("shop@example.com", Network::Bitcoin, &resolver, false)
+				.await;
+		let methods = parsed.as_ref().map(|parsed| &parsed.inner().methods[..]);
+		assert!(matches!(methods, Ok([PaymentMethod::OnChain(_)])), "{parsed:?}");
+		assert_eq!(resolver.calls(), (1, 0));
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_reads_a_value_without_the_fragment_after_it() {
+		let invoice = unexpired_invoice(Some(2_000_000));
+		let uri = format!("bitcoin:?lightning={invoice}#x");
+		let parsed = PaymentInstructions::parse(&uri, Network::Bitcoin, &DummyHrnResolver, false);
+		let parsed = match parsed.await {
+			Ok(PaymentInstructions::FixedAmount(parsed)) => parsed,
+			other => panic!("{other:?}"),
+		};
+		assert_eq!(parsed.ln_payment_amount(), Some(Amount::from_sats(2_000).unwrap()));
+	}
+
+	#[test]
+	fn only_a_bitcoin_uri_loses_its_fragment() {
+		assert_eq!(without_bitcoin_fragment("BITCOIN:a?b=c#d"), "BITCOIN:a?b=c");
+		assert_eq!(without_bitcoin_fragment("bitcoin#d:a"), "bitcoin#d:a");
+		assert_eq!(without_bitcoin_fragment("lightning:a#d"), "lightning:a#d");
 	}
 
 	#[tokio::test]
