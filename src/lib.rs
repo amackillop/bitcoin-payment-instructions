@@ -2061,6 +2061,16 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn parse_bip_21_with_only_an_lnurl_parameter_has_no_method() {
+		for uri in
+			[format!("bitcoin:?lnurl={SAMPLE_LNURL}"), format!("bitcoin:?label={SAMPLE_LNURL}")]
+		{
+			let refused = parse_mainnet(&uri).await.err();
+			assert_eq!(refused, Some(ParseError::UnknownPaymentInstructions), "{uri}");
+		}
+	}
+
+	#[tokio::test]
 	async fn parse_bip_21_with_an_lnurl_as_lightning_is_an_invalid_bolt11() {
 		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
 		let uris = [
