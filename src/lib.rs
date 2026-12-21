@@ -906,11 +906,9 @@ fn parse_resolved_instructions(
 					}
 				} else if k.eq_ignore_ascii_case("amount") || k.eq_ignore_ascii_case("req-amount") {
 					// We handle this in the second loop below
-				} else if k.eq_ignore_ascii_case("label") || k.eq_ignore_ascii_case("req-label") {
-					// We handle this in the second loop below
-				} else if k.eq_ignore_ascii_case("message") || k.eq_ignore_ascii_case("req-message")
-				{
-					// We handle this in the second loop below
+				} else if k.eq_ignore_ascii_case("label") || k.eq_ignore_ascii_case("message") {
+					// We handle this in the second loop below. Neither value is kept, so a
+					// `req-label` or `req-message` is a `req-` key we do not handle, below.
 				} else if k.eq_ignore_ascii_case("pop") || k.eq_ignore_ascii_case("req-pop") {
 					if k.eq_ignore_ascii_case("req-pop") && !supports_proof_of_payment_callbacks {
 						return Err(ParseError::UnknownRequiredParameter);
@@ -983,14 +981,13 @@ fn parse_resolved_instructions(
 						let err = "Missing value for an amount parameter in a BIP 321 bitcoin: URI";
 						return Err(ParseError::InvalidInstructions(err));
 					}
-				} else if k.eq_ignore_ascii_case("label") || k.eq_ignore_ascii_case("req-label") {
+				} else if k.eq_ignore_ascii_case("label") {
 					if label.is_some() {
 						let err = "Multiple label parameters in a BIP 321 bitcoin: URI";
 						return Err(ParseError::InvalidInstructions(err));
 					}
 					label = v;
-				} else if k.eq_ignore_ascii_case("message") || k.eq_ignore_ascii_case("req-message")
-				{
+				} else if k.eq_ignore_ascii_case("message") {
 					if message.is_some() {
 						let err = "Multiple message parameters in a BIP 321 bitcoin: URI";
 						return Err(ParseError::InvalidInstructions(err));
@@ -2293,6 +2290,32 @@ mod tests {
 		] {
 			let refused = parse_mainnet(&uri).await.err();
 			assert_eq!(refused, Some(ParseError::InvalidInstructions(invalid)), "{uri:?}");
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_refuses_a_required_label_or_message() {
+		let invoice = unexpired_invoice(Some(2_000_000));
+		for param in ["req-label=x", "req-message=x", "REQ-LABEL=x", "%72eq-message=x"] {
+			let uri = format!("bitcoin:?lightning={invoice}&{param}");
+			let refused = parse_mainnet(&uri).await.err();
+			assert_eq!(refused, Some(ParseError::UnknownRequiredParameter), "{uri}");
+		}
+
+		let uri = format!("bitcoin:?lightning={invoice}&label=x&message=y");
+		assert!(matches!(parse_mainnet(&uri).await, Ok(PaymentInstructions::FixedAmount(_))));
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_refuses_a_second_label_or_message() {
+		let invoice = unexpired_invoice(Some(2_000_000));
+		for (params, why) in [
+			("label=a&label=b", "Multiple label parameters in a BIP 321 bitcoin: URI"),
+			("message=a&message=b", "Multiple message parameters in a BIP 321 bitcoin: URI"),
+		] {
+			let uri = format!("bitcoin:?lightning={invoice}&{params}");
+			let refused = parse_mainnet(&uri).await.err();
+			assert_eq!(refused, Some(ParseError::InvalidInstructions(why)), "{uri}");
 		}
 	}
 
