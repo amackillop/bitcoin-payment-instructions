@@ -704,12 +704,11 @@ fn un_percent_encode(encoded: &str) -> Result<String, ParseError> {
 	let err = "A Proof of Payment URI was not properly %-encoded in a BIP 321 bitcoin: URI";
 	while let Some(b) = iter.next() {
 		if b == b'%' {
-			let high = iter.next().ok_or(ParseError::InvalidInstructions(err))?;
-			let low = iter.next().ok_or(ParseError::InvalidInstructions(err))?;
-			if !high.is_ascii_digit() || !low.is_ascii_digit() {
-				return Err(ParseError::InvalidInstructions(err));
-			}
-			res.push(((high - b'0') << 4) | (low - b'0'));
+			// RFC 3986 section 2.1: a percent-encoded octet is two hex digits, in either case.
+			let mut hex_digit = || iter.next().and_then(|digit| char::from(digit).to_digit(16));
+			let high = hex_digit().ok_or(ParseError::InvalidInstructions(err))?;
+			let low = hex_digit().ok_or(ParseError::InvalidInstructions(err))?;
+			res.push(((high << 4) | low) as u8);
 		} else {
 			res.push(b);
 		}
@@ -722,7 +721,11 @@ fn test_un_percent_encode() {
 	assert_eq!(un_percent_encode("%20").unwrap(), " ");
 	assert_eq!(un_percent_encode("42%20 ").unwrap(), "42  ");
 	assert!(un_percent_encode("42%2").is_err());
-	assert!(un_percent_encode("42%2a").is_err());
+	assert_eq!(un_percent_encode("42%2a").unwrap(), "42*");
+	assert_eq!(un_percent_encode("initiatingapp%3a").unwrap(), "initiatingapp:");
+	assert_eq!(un_percent_encode("initiatingapp%3A").unwrap(), "initiatingapp:");
+	assert!(un_percent_encode("42%2g").is_err());
+	assert!(un_percent_encode("42%g2").is_err());
 }
 
 fn parse_resolved_instructions(
