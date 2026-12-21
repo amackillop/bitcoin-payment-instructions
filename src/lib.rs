@@ -683,10 +683,22 @@ fn test_un_percent_encode() {
 	assert!(un_percent_encode("42%2a").is_err());
 }
 
+/// `instructions` without its fragment if it is a `bitcoin:` URI: BIP 321 URIs follow RFC 3986,
+/// whose query ends at the first `#` (section 3.4).
+fn without_bitcoin_fragment(instructions: &str) -> &str {
+	let bitcoin_uri = instructions.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("bitcoin:"));
+	if bitcoin_uri {
+		split_once(instructions, '#').0
+	} else {
+		instructions
+	}
+}
+
 fn parse_resolved_instructions(
 	instructions: &str, network: Network, supports_proof_of_payment_callbacks: bool,
 	hrn: Option<HumanReadableName>, hrn_proof: Option<Vec<u8>>,
 ) -> Result<PaymentInstructions, ParseError> {
+	let instructions = without_bitcoin_fragment(instructions);
 	let (uri_proto, uri_suffix) = split_once(instructions, ':');
 
 	if uri_proto.eq_ignore_ascii_case("bitcoin") {
@@ -1156,6 +1168,7 @@ impl PaymentInstructions {
 		supports_proof_of_payment_callbacks: bool,
 	) -> Result<PaymentInstructions, ParseError> {
 		let supports_pops = supports_proof_of_payment_callbacks;
+		let instructions = without_bitcoin_fragment(instructions);
 		let (uri_proto, _uri_suffix) = split_once(instructions, ':');
 
 		if let Ok(hrn) = HumanReadableName::from_encoded(instructions) {
@@ -1276,7 +1289,6 @@ mod tests {
 	const SAMPLE_LNURL_PLAINTEXT_HTTP: &str =
 		"LNURL1DP68GUP69UHK27RPD4CXCEFWVDHK6TEWWAJKCMPDDDHX7AMW9AKXUATJD3CZ7AR9WD6QXQHN6Q";
 
-	#[cfg(feature = "http")]
 	const SAMPLE_LNURL: &str = "LNURL1DP68GURN8GHJ7MRWW4EXCTNDW46XJMNEDEJHGTNRDAKJ7TNHV4KXCTTTDEHHWM30D3H82UNVWQHHYETXW4HXG0AH8NK";
 	#[cfg(feature = "http")]
 	const SAMPLE_LNURL_LN_PREFIX: &str = "lightning:LNURL1DP68GURN8GHJ7MRWW4EXCTNDW46XJMNEDEJHGTNRDAKJ7TNHV4KXCTTTDEHHWM30D3H82UNVWQHHYETXW4HXG0AH8NK";
@@ -1290,7 +1302,6 @@ mod tests {
 	const SAMPLE_LNURL_FALLBACK_WITH_BOTH: &str = "https://service.com/giftcard/redeem?id=123&lightning=LNURL1DP68GURN8GHJ7MRWW4EXCTNDW46XJMNEDEJHGTNRDAKJ7TNHV4KXCTTTDEHHWM30D3H82UNVWQHHYETXW4HXG0AH8NK&extra=my_extra_param#extra2=another_extra_param";
 
 	const SAMPLE_BIP21_WITH_INVOICE: &str = "bitcoin:BC1QYLH3U67J673H6Y6ALV70M0PL2YZ53TZHVXGG7U?amount=0.00001&label=sbddesign%3A%20For%20lunch%20Tuesday&message=For%20lunch%20Tuesday&lightning=LNBC10U1P3PJ257PP5YZTKWJCZ5FTL5LAXKAV23ZMZEKAW37ZK6KMV80PK4XAEV5QHTZ7QDPDWD3XGER9WD5KWM36YPRX7U3QD36KUCMGYP282ETNV3SHJCQZPGXQYZ5VQSP5USYC4LK9CHSFP53KVCNVQ456GANH60D89REYKDNGSMTJ6YW3NHVQ9QYYSSQJCEWM5CJWZ4A6RFJX77C490YCED6PEMK0UPKXHY89CMM7SCT66K8GNEANWYKZGDRWRFJE69H9U5U0W57RRCSYSAS7GADWMZXC8C6T0SPJAZUP6";
-	#[cfg(not(feature = "std"))]
 	const SAMPLE_BIP21_WITH_INVOICE_ADDR: &str = "bc1qylh3u67j673h6y6alv70m0pl2yz53tzhvxgg7u";
 	#[cfg(not(feature = "std"))]
 	const SAMPLE_BIP21_WITH_INVOICE_INVOICE: &str = "lnbc10u1p3pj257pp5yztkwjcz5ftl5laxkav23zmzekaw37zk6kmv80pk4xaev5qhtz7qdpdwd3xger9wd5kwm36yprx7u3qd36kucmgyp282etnv3shjcqzpgxqyz5vqsp5usyc4lk9chsfp53kvcnvq456ganh60d89reykdngsmtj6yw3nhvq9qyyssqjcewm5cjwz4a6rfjx77c490yced6pemk0upkxhy89cmm7sct66k8gneanwykzgdrwrfje69h9u5u0w57rrcsysas7gadwmzxc8c6t0spjazup6";
@@ -1902,5 +1913,142 @@ mod tests {
 		test_lnurl(SAMPLE_LNURL_FALLBACK_WITH_AND).await;
 		test_lnurl(SAMPLE_LNURL_FALLBACK_WITH_HASHTAG).await;
 		test_lnurl(SAMPLE_LNURL_FALLBACK_WITH_BOTH).await;
+	}
+
+	/// A mainnet invoice that is not expired, for `amt_msat` if given.
+	fn unexpired_invoice(amt_msat: Option<u64>) -> Bolt11Invoice {
+		use bitcoin::secp256k1::{Secp256k1, SecretKey};
+		use lightning::types::payment::{PaymentHash, PaymentSecret};
+		use lightning_invoice::{Currency, InvoiceBuilder};
+
+		let secp = Secp256k1::new();
+		let key = SecretKey::from_slice(&[42; 32]).unwrap();
+		let builder = InvoiceBuilder::new(Currency::Bitcoin)
+			.description(String::new())
+			.payment_hash(PaymentHash([1; 32]))
+			.payment_secret(PaymentSecret([2; 32]))
+			.duration_since_epoch(Duration::from_secs(1_700_000_000))
+			.expiry_time(Duration::from_secs(u32::MAX.into()))
+			.min_final_cltv_expiry_delta(144);
+		let sign = |hash: &_| secp.sign_ecdsa_recoverable(hash, &key);
+		match amt_msat {
+			Some(amt_msat) => builder.amount_milli_satoshis(amt_msat).build_signed(sign),
+			None => builder.build_signed(sign),
+		}
+		.unwrap()
+	}
+
+	/// A resolver that counts its calls and resolves every name over DNSSEC to `uri`.
+	struct CountingResolver {
+		uri: String,
+		hrns: core::sync::atomic::AtomicUsize,
+		lnurls: core::sync::atomic::AtomicUsize,
+	}
+
+	impl CountingResolver {
+		fn new(uri: String) -> Self {
+			Self { uri, hrns: Default::default(), lnurls: Default::default() }
+		}
+
+		fn calls(&self) -> (usize, usize) {
+			use core::sync::atomic::Ordering::Relaxed;
+			(self.hrns.load(Relaxed), self.lnurls.load(Relaxed))
+		}
+	}
+
+	impl HrnResolver for CountingResolver {
+		fn resolve_hrn<'a>(
+			&'a self, _: &'a HumanReadableName,
+		) -> crate::hrn_resolution::HrnResolutionFuture<'a> {
+			self.hrns.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+			let result = self.uri.clone();
+			alloc::boxed::Box::pin(async move { Ok(HrnResolution::DNSSEC { proof: None, result }) })
+		}
+
+		fn resolve_lnurl<'a>(
+			&'a self, _: &'a str,
+		) -> crate::hrn_resolution::HrnResolutionFuture<'a> {
+			self.lnurls.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+			alloc::boxed::Box::pin(async { Err("LNURL resolution not supported") })
+		}
+
+		fn resolve_lnurl_to_invoice<'a>(
+			&'a self, _: String, _: Amount, _: [u8; 32],
+		) -> crate::hrn_resolution::LNURLResolutionFuture<'a> {
+			alloc::boxed::Box::pin(async { Err("LNURL resolution not supported") })
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_ignores_the_fragment() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let invoice = unexpired_invoice(Some(2_000_000));
+		let two_thousand = Some(Amount::from_sats(2_000).unwrap());
+		let onchain_only = [
+			(
+				format!("bitcoin:{addr}?amount=0.00002&label=shop#&lightning={invoice}"),
+				two_thousand,
+			),
+			(format!("bitcoin:{addr}?amount=0.00002&label=#&lightning={invoice}"), two_thousand),
+			(
+				format!("BITCOIN:{addr}?AMOUNT=0.00002&LABEL=SHOP#&LIGHTNING={invoice}"),
+				two_thousand,
+			),
+			(format!("bitcoin:{addr}#{SAMPLE_LNURL}"), None),
+			(format!("bitcoin:{addr}#x"), None),
+		];
+		for (uri, amount) in onchain_only {
+			let resolver = CountingResolver::new(String::new());
+			let parsed = PaymentInstructions::parse(&uri, Network::Bitcoin, &resolver, false).await;
+			let methods = parsed.as_ref().map(|parsed| &parsed.inner().methods[..]);
+			assert!(matches!(methods, Ok([PaymentMethod::OnChain(_)])), "{uri}: {parsed:?}");
+			let onchain_amt = parsed.as_ref().map(|parsed| parsed.inner().onchain_amt);
+			assert_eq!(onchain_amt, Ok(amount), "{uri}");
+			assert_eq!(resolver.calls(), (0, 0), "{uri}");
+		}
+
+		for uri in [
+			format!("bitcoin:?label=shop#&lightning={invoice}"),
+			format!("bitcoin:?amount=0.00002&label=#&lightning={invoice}"),
+		] {
+			let resolver = CountingResolver::new(String::new());
+			let parsed = PaymentInstructions::parse(&uri, Network::Bitcoin, &resolver, false).await;
+			assert_eq!(parsed.err(), Some(ParseError::UnknownPaymentInstructions), "{uri}");
+			assert_eq!(resolver.calls(), (0, 0), "{uri}");
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_353_ignores_the_resolved_uris_fragment() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let invoice = unexpired_invoice(Some(2_000_000));
+		let resolver = CountingResolver::new(format!(
+			"bitcoin:{addr}?amount=0.00002&label=shop#&lightning={invoice}"
+		));
+		let parsed =
+			PaymentInstructions::parse("shop@example.com", Network::Bitcoin, &resolver, false)
+				.await;
+		let methods = parsed.as_ref().map(|parsed| &parsed.inner().methods[..]);
+		assert!(matches!(methods, Ok([PaymentMethod::OnChain(_)])), "{parsed:?}");
+		assert_eq!(resolver.calls(), (1, 0));
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_reads_a_value_without_the_fragment_after_it() {
+		let invoice = unexpired_invoice(Some(2_000_000));
+		let uri = format!("bitcoin:?lightning={invoice}#x");
+		let parsed = PaymentInstructions::parse(&uri, Network::Bitcoin, &DummyHrnResolver, false);
+		let parsed = match parsed.await {
+			Ok(PaymentInstructions::FixedAmount(parsed)) => parsed,
+			other => panic!("{other:?}"),
+		};
+		assert_eq!(parsed.ln_payment_amount(), Some(Amount::from_sats(2_000).unwrap()));
+	}
+
+	#[test]
+	fn only_a_bitcoin_uri_loses_its_fragment() {
+		assert_eq!(without_bitcoin_fragment("BITCOIN:a?b=c#d"), "BITCOIN:a?b=c");
+		assert_eq!(without_bitcoin_fragment("bitcoin#d:a"), "bitcoin#d:a");
+		assert_eq!(without_bitcoin_fragment("lightning:a#d"), "lightning:a#d");
 	}
 }
