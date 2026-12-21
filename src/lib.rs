@@ -728,6 +728,44 @@ fn test_un_percent_encode() {
 	assert!(un_percent_encode("42%g2").is_err());
 }
 
+/// A BIP 321 query parameter's key as it is compared: RFC 3986 section 2.3 makes a
+/// percent-escaped unreserved character equivalent to the character, so it is decoded, while any
+/// other escape is kept as written.
+fn param_key(key: &str) -> Result<String, ParseError> {
+	let unescaped = "A query parameter key in a BIP 321 bitcoin: URI was not properly %-encoded";
+	let invalid =
+		"A query parameter key in a BIP 321 bitcoin: URI held a character a URI query cannot";
+	let unreserved = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~');
+	// BIP 321's qchar: what RFC 3986 section 3.4 allows in a query, but the `&` and `=` it
+	// separates parameters with. A `%` begins an escape, which the loop checks for first.
+	let qchar = |c: char| unreserved(c) || "!$'()*+,;:@/?".contains(c);
+	let mut res = String::with_capacity(key.len());
+	let mut chars = key.chars();
+	while let Some(c) = chars.next() {
+		if c == '%' {
+			let mut hex_digit =
+				|| chars.next().and_then(|digit| Some((digit, digit.to_digit(16)?)));
+			let ((high, high_value), (low, low_value)) = match (hex_digit(), hex_digit()) {
+				(Some(high), Some(low)) => (high, low),
+				_ => return Err(ParseError::InvalidInstructions(unescaped)),
+			};
+			let decoded = char::from(((high_value << 4) | low_value) as u8);
+			if unreserved(decoded) {
+				res.push(decoded);
+			} else {
+				res.push(c);
+				res.push(high);
+				res.push(low);
+			}
+		} else if qchar(c) {
+			res.push(c);
+		} else {
+			return Err(ParseError::InvalidInstructions(invalid));
+		}
+	}
+	Ok(res)
+}
+
 fn parse_resolved_instructions(
 	instructions: &str, network: Network, supports_proof_of_payment_callbacks: bool,
 	hrn: Option<HumanReadableName>, hrn_proof: Option<Vec<u8>>,
@@ -749,6 +787,8 @@ fn parse_resolved_instructions(
 			let mut ark_amt = None;
 			for param in params.split('&') {
 				let (k, v) = split_once(param, '=');
+				let key = param_key(k)?;
+				let k = key.as_str();
 
 				let mut parse_segwit = |pfx| {
 					if let Some(address_string) = v {
@@ -901,6 +941,8 @@ fn parse_resolved_instructions(
 			let mut uri_amt = None;
 			for param in params.split('&') {
 				let (k, v) = split_once(param, '=');
+				let key = param_key(k)?;
+				let k = key.as_str();
 				if k.eq_ignore_ascii_case("amount") || k.eq_ignore_ascii_case("req-amount") {
 					if let Some(v) = v {
 						if had_amt_param {
@@ -1883,6 +1925,17 @@ mod tests {
 	}
 
 	fn unexpired_invoice_of(currency: Currency, amt_msat: Option<u64>) -> Bolt11Invoice {
+		signed_invoice(currency, [1; 32], amt_msat)
+	}
+
+	/// A mainnet invoice that is not expired, for `payment_hash` and `amt_msat` if given.
+	fn unexpired_invoice_paying(payment_hash: [u8; 32], amt_msat: Option<u64>) -> Bolt11Invoice {
+		signed_invoice(Currency::Bitcoin, payment_hash, amt_msat)
+	}
+
+	fn signed_invoice(
+		currency: Currency, payment_hash: [u8; 32], amt_msat: Option<u64>,
+	) -> Bolt11Invoice {
 		use bitcoin::secp256k1::{Secp256k1, SecretKey};
 		use lightning::types::payment::{PaymentHash, PaymentSecret};
 		use lightning_invoice::InvoiceBuilder;
@@ -1891,7 +1944,7 @@ mod tests {
 		let key = SecretKey::from_slice(&[42; 32]).unwrap();
 		let builder = InvoiceBuilder::new(currency)
 			.description(String::new())
-			.payment_hash(PaymentHash([1; 32]))
+			.payment_hash(PaymentHash(payment_hash))
 			.payment_secret(PaymentSecret([2; 32]))
 			.duration_since_epoch(Duration::from_secs(1_700_000_000))
 			.expiry_time(Duration::from_secs(u32::MAX.into()))
@@ -2023,6 +2076,97 @@ mod tests {
 		let uri = format!("bitcoin:?amount=0.00001&lno={offer}");
 		let refused = parse_mainnet(&uri).await.err();
 		assert_eq!(refused, Some(ParseError::InconsistentInstructions(WHY_AMOUNTLESS)));
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_decodes_escaped_unreserved_characters_in_keys() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		let invoice = unexpired_invoice(Some(2_000_000));
+		let uri = format!("bitcoin:{addr}?%61mount=0.00001&lightning={invoice}");
+		assert_eq!(
+			parse_mainnet(&uri).await.err(),
+			Some(ParseError::InconsistentInstructions(WHY_DIFFERED))
+		);
+
+		let uri = format!("bitcoin:{addr}?%61mount=0.00001");
+		let parsed = match parse_mainnet(&uri).await {
+			Ok(PaymentInstructions::FixedAmount(parsed)) => parsed,
+			other => panic!("{other:?}"),
+		};
+		assert_eq!(parsed.onchain_payment_amount(), Some(Amount::from_sats(1_000).unwrap()));
+		let uri = format!("bitcoin:{addr}?%61mount=0.00001&amount=0.00002");
+		let why = "Multiple amount parameters in a BIP 321 bitcoin: URI ";
+		assert_eq!(parse_mainnet(&uri).await.err(), Some(ParseError::InvalidInstructions(why)));
+
+		let first = unexpired_invoice_paying([3; 32], Some(2_000_000));
+		let second = unexpired_invoice_paying([4; 32], Some(2_000_000));
+		for uri in [
+			format!("bitcoin:?%6Cightning={first}&lightning={second}"),
+			format!("bitcoin:?%6cightning={first}&lightning={second}"),
+			format!("BITCOIN:?%4CIGHTNING={first}&LIGHTNING={second}"),
+		] {
+			let parsed = match parse_mainnet(&uri).await {
+				Ok(PaymentInstructions::FixedAmount(parsed)) => parsed,
+				other => panic!("{uri}: {other:?}"),
+			};
+			let invoices: Vec<_> = parsed
+				.methods()
+				.iter()
+				.filter_map(|method| match method {
+					PaymentMethod::LightningBolt11(invoice) => Some(invoice.payment_hash()),
+					_ => None,
+				})
+				.collect();
+			assert_eq!(invoices, [first.payment_hash(), second.payment_hash()], "{uri}");
+		}
+
+		for uri in
+			[format!("bitcoin:{addr}?%72eq-pop=app:"), format!("bitcoin:{addr}?req%2Dpop=app:")]
+		{
+			assert_eq!(
+				parse_mainnet(&uri).await.err(),
+				Some(ParseError::UnknownRequiredParameter),
+				"{uri}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_keeps_other_escapes_in_keys() {
+		// `%3D` escapes `=`, which is reserved, so `amount%3D` is another key and is ignored.
+		let uri = format!("bitcoin:{SAMPLE_BIP21_WITH_INVOICE_ADDR}?amount%3D=0.00001");
+		assert!(matches!(
+			parse_mainnet(&uri).await,
+			Ok(PaymentInstructions::ConfigurableAmount(_))
+		));
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_refuses_a_key_a_uri_query_cannot_hold() {
+		let unescaped =
+			"A query parameter key in a BIP 321 bitcoin: URI was not properly %-encoded";
+		let invalid =
+			"A query parameter key in a BIP 321 bitcoin: URI held a character a URI query cannot";
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		for key in ["%G1", "x%6", "x%"] {
+			let uri = format!("bitcoin:{addr}?{key}=1");
+			let refused = parse_mainnet(&uri).await.err();
+			assert_eq!(refused, Some(ParseError::InvalidInstructions(unescaped)), "{uri}");
+		}
+
+		// WHATWG URL parsers drop a tab, CR or LF in a query, so would read each key as known.
+		let invoice = unexpired_invoice(Some(2_000_000));
+		let first = unexpired_invoice_paying([3; 32], Some(2_000_000));
+		for uri in [
+			format!("bitcoin:?am\nount=0.00001&lightning={invoice}"),
+			format!("bitcoin:?ligh\ttning={first}&lightning={invoice}"),
+			format!("bitcoin:?re\rq-pop=https:evil&lightning={invoice}"),
+			format!("bitcoin:?a mount=0.00001&lightning={invoice}"),
+			format!("bitcoin:?amöunt=0.00001&lightning={invoice}"),
+		] {
+			let refused = parse_mainnet(&uri).await.err();
+			assert_eq!(refused, Some(ParseError::InvalidInstructions(invalid)), "{uri:?}");
+		}
 	}
 
 	#[tokio::test]
