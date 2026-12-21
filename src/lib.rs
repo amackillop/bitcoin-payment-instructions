@@ -694,6 +694,7 @@ fn parse_resolved_instructions(
 		let mut methods = Vec::new();
 		let mut description = None;
 		let mut pop_callback = None;
+		let mut pop_seen = false;
 		if !body.is_empty() {
 			let addr = Address::from_str(body).map_err(ParseError::InvalidOnChain)?;
 			let address = addr.require_network(network).map_err(|_| ParseError::WrongNetwork)?;
@@ -817,13 +818,15 @@ fn parse_resolved_instructions(
 				{
 					// We handle this in the second loop below
 				} else if k.eq_ignore_ascii_case("pop") || k.eq_ignore_ascii_case("req-pop") {
-					if k.eq_ignore_ascii_case("req-pop") && !supports_proof_of_payment_callbacks {
+					let required = k.eq_ignore_ascii_case("req-pop");
+					if required && !supports_proof_of_payment_callbacks {
 						return Err(ParseError::UnknownRequiredParameter);
 					}
-					if pop_callback.is_some() {
+					if pop_seen {
 						let err = "Multiple proof of payment callbacks appeared in a BIP 321 bitcoin: URI";
 						return Err(ParseError::InvalidInstructions(err));
 					}
+					pop_seen = true;
 					if let Some(v) = v {
 						let callback_uri = un_percent_encode(v)?;
 						let (proto, _) = split_once(&callback_uri, ':');
@@ -839,11 +842,14 @@ fn parse_resolved_instructions(
 							|| proto.eq_ignore_ascii_case("tel") // lol
 							|| proto.eq_ignore_ascii_case("data")
 							|| proto.eq_ignore_ascii_case("blob");
-						if proto_isnt_local_app {
+						if !proto_isnt_local_app {
+							pop_callback = Some(callback_uri);
+						} else if required {
 							let err = "Proof of payment callback would not have opened a local app";
 							return Err(ParseError::InvalidInstructions(err));
 						}
-						pop_callback = Some(callback_uri);
+						// BIP 321: for such an optional `pop`, "the wallet should make a payment as it
+						// normally would but MUST NOT interact with" the URI, so it is dropped.
 					} else {
 						let err = "Missing value for a Proof of Payment instruction in a BIP 321 bitcoin: URI";
 						return Err(ParseError::InvalidInstructions(err));
@@ -1290,7 +1296,6 @@ mod tests {
 	const SAMPLE_LNURL_FALLBACK_WITH_BOTH: &str = "https://service.com/giftcard/redeem?id=123&lightning=LNURL1DP68GURN8GHJ7MRWW4EXCTNDW46XJMNEDEJHGTNRDAKJ7TNHV4KXCTTTDEHHWM30D3H82UNVWQHHYETXW4HXG0AH8NK&extra=my_extra_param#extra2=another_extra_param";
 
 	const SAMPLE_BIP21_WITH_INVOICE: &str = "bitcoin:BC1QYLH3U67J673H6Y6ALV70M0PL2YZ53TZHVXGG7U?amount=0.00001&label=sbddesign%3A%20For%20lunch%20Tuesday&message=For%20lunch%20Tuesday&lightning=LNBC10U1P3PJ257PP5YZTKWJCZ5FTL5LAXKAV23ZMZEKAW37ZK6KMV80PK4XAEV5QHTZ7QDPDWD3XGER9WD5KWM36YPRX7U3QD36KUCMGYP282ETNV3SHJCQZPGXQYZ5VQSP5USYC4LK9CHSFP53KVCNVQ456GANH60D89REYKDNGSMTJ6YW3NHVQ9QYYSSQJCEWM5CJWZ4A6RFJX77C490YCED6PEMK0UPKXHY89CMM7SCT66K8GNEANWYKZGDRWRFJE69H9U5U0W57RRCSYSAS7GADWMZXC8C6T0SPJAZUP6";
-	#[cfg(not(feature = "std"))]
 	const SAMPLE_BIP21_WITH_INVOICE_ADDR: &str = "bc1qylh3u67j673h6y6alv70m0pl2yz53tzhvxgg7u";
 	#[cfg(not(feature = "std"))]
 	const SAMPLE_BIP21_WITH_INVOICE_INVOICE: &str = "lnbc10u1p3pj257pp5yztkwjcz5ftl5laxkav23zmzekaw37zk6kmv80pk4xaev5qhtz7qdpdwd3xger9wd5kwm36yprx7u3qd36kucmgyp282etnv3shjcqzpgxqyz5vqsp5usyc4lk9chsfp53kvcnvq456ganh60d89reykdngsmtj6yw3nhvq9qyyssqjcewm5cjwz4a6rfjx77c490yced6pemk0upkxhy89cmm7sct66k8gneanwykzgdrwrfje69h9u5u0w57rrcsysas7gadwmzxc8c6t0spjazup6";
@@ -1902,5 +1907,95 @@ mod tests {
 		test_lnurl(SAMPLE_LNURL_FALLBACK_WITH_AND).await;
 		test_lnurl(SAMPLE_LNURL_FALLBACK_WITH_HASHTAG).await;
 		test_lnurl(SAMPLE_LNURL_FALLBACK_WITH_BOTH).await;
+	}
+
+	/// A mainnet invoice that is not expired, for `amt_msat` if given.
+	fn unexpired_invoice(amt_msat: Option<u64>) -> Bolt11Invoice {
+		use bitcoin::secp256k1::{Secp256k1, SecretKey};
+		use lightning::types::payment::{PaymentHash, PaymentSecret};
+		use lightning_invoice::{Currency, InvoiceBuilder};
+
+		let secp = Secp256k1::new();
+		let key = SecretKey::from_slice(&[42; 32]).unwrap();
+		let builder = InvoiceBuilder::new(Currency::Bitcoin)
+			.description(String::new())
+			.payment_hash(PaymentHash([1; 32]))
+			.payment_secret(PaymentSecret([2; 32]))
+			.duration_since_epoch(Duration::from_secs(1_700_000_000))
+			.expiry_time(Duration::from_secs(u32::MAX.into()))
+			.min_final_cltv_expiry_delta(144);
+		let sign = |hash: &_| secp.sign_ecdsa_recoverable(hash, &key);
+		match amt_msat {
+			Some(amt_msat) => builder.amount_milli_satoshis(amt_msat).build_signed(sign),
+			None => builder.build_signed(sign),
+		}
+		.unwrap()
+	}
+
+	async fn parse_mainnet(instructions: &str) -> Result<PaymentInstructions, ParseError> {
+		PaymentInstructions::parse(instructions, Network::Bitcoin, &DummyHrnResolver, false).await
+	}
+
+	async fn parse_with_callbacks(instructions: &str) -> Result<PaymentInstructions, ParseError> {
+		PaymentInstructions::parse(instructions, Network::Bitcoin, &DummyHrnResolver, true).await
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_drops_an_optional_pop_that_would_open_a_browser() {
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		for pop in ["https:iwantyouripaddress.com", "HTTPS:"] {
+			let uri = format!("bitcoin:{addr}?pop={pop}");
+			for parsed in [parse_mainnet(&uri).await, parse_with_callbacks(&uri).await] {
+				let callback = parsed.as_ref().map(|parsed| parsed.inner().pop_callback.clone());
+				assert_eq!(callback, Ok(None), "{uri}");
+			}
+		}
+
+		let invoice = unexpired_invoice(None);
+		for (pop, kept) in [
+			("initiatingapp:", "initiatingapp:"),
+			("callbackuri:body?pop=", "callbackuri:body?pop="),
+			("app:?", "app:?"),
+		] {
+			let uri = format!("bitcoin:{addr}?lightning={invoice}&pop={pop}");
+			let parsed = parse_with_callbacks(&uri).await;
+			let callback = parsed.as_ref().map(|parsed| parsed.inner().pop_callback.as_deref());
+			assert_eq!(callback, Ok(Some(kept)), "{uri}");
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_refuses_a_required_pop_that_would_open_a_browser() {
+		let why = "Proof of payment callback would not have opened a local app";
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		for pop in ["https:evilwebsite.com"] {
+			let uri = format!("bitcoin:{addr}?req-pop={pop}");
+			let refused = parse_with_callbacks(&uri).await.err();
+			assert_eq!(refused, Some(ParseError::InvalidInstructions(why)), "{uri}");
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_refuses_a_second_pop_after_dropping_the_first() {
+		let why = "Multiple proof of payment callbacks appeared in a BIP 321 bitcoin: URI";
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		for params in ["pop=https:x&pop=app:", "pop=https:x&req-pop=app:"] {
+			let uri = format!("bitcoin:{addr}?{params}");
+			let refused = parse_with_callbacks(&uri).await.err();
+			assert_eq!(refused, Some(ParseError::InvalidInstructions(why)), "{uri}");
+		}
+	}
+
+	#[tokio::test]
+	async fn parse_bip_21_refuses_an_optional_pop_that_is_no_uri_prefix() {
+		let unencoded =
+			"A Proof of Payment URI was not properly %-encoded in a BIP 321 bitcoin: URI";
+		let missing = "Missing value for a Proof of Payment instruction in a BIP 321 bitcoin: URI";
+		let addr = SAMPLE_BIP21_WITH_INVOICE_ADDR;
+		for (params, why) in [("pop=%ZZ", unencoded), ("pop=%80", unencoded), ("pop", missing)] {
+			let uri = format!("bitcoin:{addr}?{params}");
+			let refused = parse_mainnet(&uri).await.err();
+			assert_eq!(refused, Some(ParseError::InvalidInstructions(why)), "{uri}");
+		}
 	}
 }
